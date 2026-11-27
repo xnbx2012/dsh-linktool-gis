@@ -35,7 +35,7 @@ export function apply(ctx) {
         console.log('RUNTIME PASS 7 native MCP registrations');
       }
 // 0.2.1-rc.5: startActivation 取代了 subagents.start；activation 结果通过 .result/.dispose 使用。
-const startLinktool = (name, request) => ctx.subagents.startActivation({ provider: name, label: request.label ?? name, delivery: 'caller', signal: request.signal, request });
+const startLinktool = (name, request) => ctx.subagents.startActivation({ provider: name, label: request.label ?? name, delivery: 'caller', signal: request.signal, parent: request.parent, prompt: request.prompt, request });
 if (process.env.LINKTOOL_VERIFY_GIS === '1') {
         const locate = spawnSync('python',['-c','import sys;sys.path.insert(0,sys.argv[1]);from find_arcpy import find_py_interpreter;print(find_py_interpreter() or "")',join(resourceRoot,'scripts/shared')],{encoding:'utf8',windowsHide:true,env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
         const python = locate.stdout.trim(); assert(python,'ArcGIS Pro Python required');
@@ -69,22 +69,35 @@ if (process.env.LINKTOOL_VERIFY_GIS === '1') {
         console.log('RUNTIME PASS agent ' + record.name + ', tools=' + names.length);
         await run.dispose();
       }
-      const execute = (name, args) => ctx.tools.execute({ callId: randomUUID(), name, arguments: args, agent, signal: new AbortController().signal });
+      // Host-version tolerant execute: dsh >=0.2.2 uses the batch {calls} shape
+      // with stringified arguments; dsh 0.2.1 uses a single call object.
+      const execute = async (name, args) => {
+        const batch = await ctx.tools.execute({ calls: [{ id: randomUUID(), name, arguments: JSON.stringify(args) }], agent, signal: new AbortController().signal });
+        const first = batch?.results?.[0]?.result;
+        if (first?.isError && String(first.error?.message ?? '').includes('losslessly JSON')) {
+          return ctx.tools.execute({ callId: randomUUID(), name, arguments: args, agent, signal: new AbortController().signal });
+        }
+        if (first === undefined || (first?.isError && String(first.error?.message ?? '').includes('losslessly JSON'))) {
+          return ctx.tools.execute({ callId: randomUUID(), name, arguments: args, agent, signal: new AbortController().signal });
+        }
+        return first ?? batch;
+      };
+      const firstResult = (r) => Array.isArray(r?.results) ? r.results[0].result : r;
       const before = calls.length;
-      const fork = await execute('Skill', { skill: 'data-retrieval', args: 'fork input sentinel' });
+      const fork = firstResult(await execute('Skill', { skill: 'data-retrieval', args: 'fork input sentinel' }));
       assert(!fork.isError, JSON.stringify(fork)); assert.equal(calls.length, before + 1);
       console.log('RUNTIME PASS fork Skill');
-      const inline = await execute('Skill', { skill: 'data-analyzer', args: '' }); assert(!inline.isError, JSON.stringify(inline));
+      const inline = firstResult(await execute('Skill', { skill: 'data-analyzer', args: '' })); assert(!inline.isError, JSON.stringify(inline));
       console.log('RUNTIME PASS inline Skill');
-      const read = await execute('Read',{file_path:'plugin/skills/tool-report/formatting-guide.md'}); assert(!read.isError, JSON.stringify(read));
-      const shell = await execute('Bash',{command:'officecli --version'}); assert(!shell.isError,JSON.stringify(shell));
+      const read = firstResult(await execute('Read',{file_path:'plugin/skills/tool-report/formatting-guide.md'})); assert(!read.isError, JSON.stringify(read));
+      const shell = firstResult(await execute('Bash',{command:'officecli --version'})); assert(!shell.isError,JSON.stringify(shell));
       console.log('RUNTIME PASS resource Read + Windows Bash + bundled officecli');
       const path = join(cwd, '02_WorkSpace', 'workflow_script.js');
       writeFileSync(path, 'export const meta = {name:"verify",description:"runtime check"};\nconst value = await agent("workflow sentinel", {agentType:"linktool-plugin:data-retrieval"});\nreturn value;');
-      const workflow = await execute('Workflow', { scriptPath: path }); assert(!workflow.isError, JSON.stringify(workflow));
+      const workflow = firstResult(await execute('Workflow', { scriptPath: path })); assert(!workflow.isError, JSON.stringify(workflow));
       const callsBeforeResume=calls.length;
-      const resumed = await execute('Workflow', { scriptPath: path, resumeFromRunId: workflow.value.runId }); assert(!resumed.isError, JSON.stringify(resumed)); assert.equal(calls.length,callsBeforeResume,'resume must use completed agent cache');
-      const rejected = await execute('Workflow', { scriptPath: path, resumeFromRunId: workflow.value.runId }); assert(rejected.isError);
+      const resumed = firstResult(await execute('Workflow', { scriptPath: path, resumeFromRunId: workflow.value.runId })); assert(!resumed.isError, JSON.stringify(resumed)); assert.equal(calls.length,callsBeforeResume,'resume must use completed agent cache');
+      const rejected = firstResult(await execute('Workflow', { scriptPath: path, resumeFromRunId: workflow.value.runId })); assert(rejected.isError);
       console.log('RUNTIME PASS Workflow + resume cache + retry limit');
       console.log('LINKTOOL_RUNTIME_OK');
       await handle.dispose();
