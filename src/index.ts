@@ -66,7 +66,8 @@ interface McpConfig { type?: string; command?: string; args?: string[]; env?: Re
 const toRun = (activation: SubagentActivation): SubagentRun => ({ id: randomUUID() as SessionId, result: activation.result, dispose: () => activation.dispose() });
 
 export function apply(ctx: Context, overrides: Config = {}): void {
-  const config: RuntimeConfig = { ...loadRuntime(), ...overrides };
+  const runtime = loadRuntime();
+  const config: RuntimeConfig = { ...runtime, ...overrides };
   const pending = new AsyncLocalStorage<AgentState>();
   const states = new WeakMap<Agent, AgentState>();
   const live = new Set<Agent>();
@@ -382,18 +383,29 @@ ${catalog.agents.map(a => `- linktool-plugin:${a.name}: ${String(a.metadata.desc
   } });
   ctx.systemPrompt.section({ name: 'linktool:mcp-names', order: 101, interpolate: false, text: `实际 MCP 调用使用 Harness 短工具名；原提示词名称映射如下，仅调用当前已注册的工具：\n${[...refs].map(n => `${n} → ${mcpTarget(n, config)}`).join('\n')}` });
   if (config.mcpEnabled) {
+    const servers = resolvedServers();
+    // 宿主经 schemastery 解析后 Config 的 default([]) 会物化：profile patch 只写
+    // 引擎字段时（桌面端即如此），enabledServers 变成空数组并覆盖 runtime.json 的
+    // 出厂清单 → 零个 MCP server 挂载，模型所见 mcp__ 工具全缺。设置页从未暴露
+    // enabledServers，空列表只可能是"未配置"而非用户清空，回退出厂清单；其中
+    // 配置不可用的 server（如未设 LINKTOOL_MEMORY_URL 的 memory-server，URL 展开为
+    // 空）跳过——挂载只会产生永久连接失败与看门狗重挂载噪音。
+    const enabled = config.enabledServers?.length ? config.enabledServers : (runtime.enabledServers ?? []).filter(name => {
+      const url = (servers[name] as { url?: string } | undefined)?.url;
+      return url === undefined || /^https?:\/\//.test(url);
+    });
+    const mounted = new Map<string, { config: McpClient.Config; fiber: Fiber }>();
+    for (const [server, resolved] of Object.entries(servers)) {
+      if (enabled.includes(server)) {
+        mounted.set(server, { config: resolved as unknown as McpClient.Config, fiber: ctx.plugin(McpClient, resolved as unknown as McpClient.Config) });
+      }
+    }
     // MCP 连接看门狗：stdio server 启动失败（首装 uv 依赖下载、陈旧 venv 重建、
     // 重连预算耗尽）后 dsh-mcp-client 不会无限重试，mcp__ 工具零注册且表现为
     // "MCP 未连接"。宿主没有 mcpManager 服务（读取不存在的属性会抛
     // "cannot get property ... without inject"，async 回调里变成 unhandled
     // rejection 并被桌面宿主按致命错误处理），因此用 dispose+重挂载 McpClient
     // 实现重建：dsh-mcp-client 自身的恢复指引即 "reload the plugin"。
-    const mounted = new Map<string, { config: McpClient.Config; fiber: Fiber }>();
-    for (const [server, resolved] of Object.entries(resolvedServers())) {
-      if (config.enabledServers.includes(server)) {
-        mounted.set(server, { config: resolved as unknown as McpClient.Config, fiber: ctx.plugin(McpClient, resolved as unknown as McpClient.Config) });
-      }
-    }
     const zeroToolStreak = new Map<string, number>();
     const remountCount = new Map<string, number>();
     const serverHasTools = (server: string): boolean => ctx.tools.schemas().some(t => t.name.startsWith(`mcp__${server}__`) || t.name.startsWith(`mcp__plugin_linktool-plugin_${server}__`));
