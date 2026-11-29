@@ -4,7 +4,7 @@ import { join, dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type {} from '@deepseek-ai/dsh-user-questions';
 import type { SessionId } from '@deepseek-ai/dsh-session';
-import type { Context } from '@deepseek-ai/cordis';
+import type { Context, Fiber } from '@deepseek-ai/cordis';
 // Types-only: pulls the loader's `loader/volatile-update` event augmentation
 // into cordis Events (erased at runtime; the loader itself is Host-owned).
 import type {} from '@deepseek-ai/cordis-plugin-loader';
@@ -15,7 +15,7 @@ import { resolvedServers } from './mcp.js';
 import * as McpClient from '@deepseek-ai/dsh-mcp-client';
 import { HookBridge } from './hooks.js';
 import { benchmarkPolicy, catalog, guardFields, packageRoot, resourceRoot, loadRuntime, readJson, body, getAgent, getSkill, agentName, sessionKey, skillAllowed, skillProvider, definition, workspace, inside, type AgentRecord, type SkillRecord, type RuntimeConfig, type HookGuardConfig } from './catalog.js';
-import { textTool, registerTasks, registerResources, aliasDefinition, builtins, mcpTarget, mapArguments, toolAllowed, atomicJson } from './tools.js';
+import { textTool, registerTasks, aliasDefinition, builtins, mcpTarget, mapArguments, toolAllowed, atomicJson } from './tools.js';
 import { registerWorkflow } from './workflow.js';
 import { switchesOf, type HookSwitch, type HookSwitches } from './guard.js';
 import { ENGINE_FIELDS, createEngineManager, engineStatus, writeEngineSwitches } from './engines.js';
@@ -92,8 +92,19 @@ export function apply(ctx: Context, overrides: Config = {}): void {
     },
   };
   const hooks = new HookBridge(ctx, config, identity, agent => agent ? states.get(agent)?.activeSkill ?? rootSkills.get(agent) : undefined, { switches });
+  // ArcGIS Pro 引擎活开关：设置页 volatile 提交后实时生效；配置缺失时与 shipped 默认一致（关闭）。
+  const engineArcgisLive = (): boolean => readLiveSwitch('engineArcgis') ?? (overrides as Record<string, unknown>).engineArcgis === true;
+  // 全局拦截（主会话与所有子智能体一致）：ArcGIS Pro 关闭时，execute_gis_tool 一律
+  // 拒绝 arcpy 工具并给出替代指引——MCP 服务端已有同名闸门，这里是宿主侧双保险。
+  ctx.tools.guard(exec => {
+    if (!exec.name.endsWith('__execute_gis_tool') || engineArcgisLive()) return undefined;
+    const toolName = String((exec.arguments as { tool_name?: unknown } | undefined)?.tool_name ?? '');
+    if (/^arcpy/i.test(toolName)) return `ArcGIS Pro 引擎已在设置中关闭（engineArcgis=false）：禁止调用 arcpy 工具 '${toolName}'。请改用 qgis_*（QGIS 处理算法）、wbt_*（WhiteboxTools）、gdal_* 或内置引擎的等价工具。`;
+    return undefined;
+  });
   registerTasks(ctx);
-  registerResources(ctx, config);
+  // 旧 MCP Resources/Prompts 面已废弃：现代 MCP 实际只使用 Tools 面，
+  // list/read MCP resource 调用必然为空，只浪费轮次与 Token——不再注册。
   const refs = new Set<string>();
   for (const doc of [...catalog.agents, ...catalog.skills]) for (const match of body(doc).matchAll(/mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_]+/g)) refs.add(match[0]);
   for (const agent of catalog.agents) for (const tool of agent.tools) if (tool.startsWith('mcp__')) refs.add(tool);
@@ -349,7 +360,20 @@ export function apply(ctx: Context, overrides: Config = {}): void {
     return { ...downstream, messages: [...downstream.messages.filter(m => !forkMessages.some(f => f.id === m.id)), ...outputs] };
   });
 
-  ctx.systemPrompt.section({ name: 'linktool:entry', order: 100, interpolate: false, text: `LinkTool GIS 专用插件已加载。凡涉及 GIS/地理数据/地图/空间分析的任务（即使未点名 LinkTool 或任何角色），按以下规则处理：\n主会话默认配备 arcgis-mcp-server 全部工具（工具清单中 mcp__arcgis-mcp-server__* 全套，含 execute_gis_tool 五引擎统一入口）。\n轻量操作由主会话直接执行、无需委派：数据查看与单点查询（list_gdb_contents / query_feature_attributes / get_data_properties / get_field_unique_values）、引擎状态（get_engine_status / list_available_tools）、单步轻量分析（execute_gis_tool 单次调用或 ≤2 步的简单链条，输入输出路径已明确）。\n超出轻量范围（多步流程/复杂制图/空间建模/需交付报告）才走委派：先用 Agent 工具委派 linktool-plugin:question-classify 快速分流，主会话不要自行做多步探索或长时间停留。分流规则：\n- 制图/出图/专题图/地图美化 → question-classify 直达 linktool-plugin:gis-data-visualisation（不摸底）\n- 单步空间分析（缓冲/裁剪/相交等）与明确单点查询 → question-classify 直达 linktool-plugin:gis-tool 或主会话直接输出\n- 复杂流程（选址/适宜性评价/多因子叠加/需报告）→ question-classify 经 linktool-plugin:data-retrieval 快速摸底后交 linktool-plugin:task-plan，由其生成单一完整 Workflow 委派其它智能体\n- 简单任务全程最多 3 个智能体实例；禁止过度探索与多级停留\n用户明确指定角色时可直接委派该角色。角色列表：\n${catalog.agents.map(a => `- linktool-plugin:${a.name}: ${String(a.metadata.description ?? '')}`).join('\n')}\n完整复杂任务由 task-plan 通过迁移后的 Workflow 工具执行。提示词中原始工具名仍可由相应 Agent 使用。` });
+  ctx.systemPrompt.section({ name: 'linktool:entry', order: 100, interpolate: false, text: () => {
+    const arcgisOff = !engineArcgisLive();
+    return `LinkTool GIS 专用插件已加载。凡涉及 GIS/地理数据/地图/空间分析的任务（即使未点名 LinkTool 或任何角色），按以下规则处理：
+主会话默认配备 arcgis-mcp-server 全部工具（工具清单中 mcp__arcgis-mcp-server__* 全套，含 execute_gis_tool 多引擎统一入口）。
+轻量操作由主会话直接执行、无需委派：数据查看与单点查询（list_gdb_contents / query_feature_attributes / get_data_properties / get_field_unique_values）、引擎状态（get_engine_status / list_available_tools）、单步轻量分析（execute_gis_tool 单次调用或 ≤2 步的简单链条，输入输出路径已明确）。
+超出轻量范围（多步流程/复杂制图/空间建模/需交付报告）才走委派：先用 Agent 工具委派 linktool-plugin:question-classify 快速分流，主会话不要自行做多步探索或长时间停留。分流规则：
+- 制图/出图/专题图/地图美化 → question-classify 直达 linktool-plugin:gis-data-visualisation（不摸底）
+- 单步空间分析（缓冲/裁剪/相交等）与明确单点查询 → question-classify 直达 linktool-plugin:gis-tool 或主会话直接输出
+- 复杂流程（选址/适宜性评价/耕地质量等级评价/多因子叠加/需报告）→ question-classify 经 linktool-plugin:data-retrieval 快速摸底后交 linktool-plugin:task-plan，由其生成单一完整 Workflow 委派其它智能体
+- 简单任务全程最多 3 个智能体实例；禁止过度探索与多级停留
+用户明确指定角色时可直接委派该角色。角色列表：
+${catalog.agents.map(a => `- linktool-plugin:${a.name}: ${String(a.metadata.description ?? '')}`).join('\n')}
+完整复杂任务由 task-plan 通过迁移后的 Workflow 工具执行。提示词中原始工具名仍可由相应 Agent 使用。${arcgisOff ? `\n【引擎限制·必须遵守】ArcGIS Pro（arcpy）引擎已在设置中关闭（engineArcgis=false）：禁止调用、建议或引导任何智能体调用 arcpy_*/ArcGIS Pro 工具；execute_gis_tool 仅允许使用 qgis_*（QGIS）、wbt_*（WhiteboxTools）、gdal_*（GDAL）与内置引擎工具。分析/制图/报告中的引擎选型一律指向 QGIS、WhiteboxTools、GDAL 或内置引擎。` : ''}`;
+  } });
   // 动态枚举主会话当前真实可用的 arcgis 工具：MCP 晚连时 refs 文档名不全，
   // 以全局注册表为准逐轮刷新，模型所见与实际一致（无工具时该段为空）。
   ctx.systemPrompt.section({ name: 'linktool:arcgis-tools', order: 102, interpolate: false, text: () => {
@@ -358,8 +382,49 @@ export function apply(ctx: Context, overrides: Config = {}): void {
   } });
   ctx.systemPrompt.section({ name: 'linktool:mcp-names', order: 101, interpolate: false, text: `实际 MCP 调用使用 Harness 短工具名；原提示词名称映射如下，仅调用当前已注册的工具：\n${[...refs].map(n => `${n} → ${mcpTarget(n, config)}`).join('\n')}` });
   if (config.mcpEnabled) {
+    // MCP 连接看门狗：stdio server 启动失败（首装 uv 依赖下载、陈旧 venv 重建、
+    // 重连预算耗尽）后 dsh-mcp-client 不会无限重试，mcp__ 工具零注册且表现为
+    // "MCP 未连接"。宿主没有 mcpManager 服务（读取不存在的属性会抛
+    // "cannot get property ... without inject"，async 回调里变成 unhandled
+    // rejection 并被桌面宿主按致命错误处理），因此用 dispose+重挂载 McpClient
+    // 实现重建：dsh-mcp-client 自身的恢复指引即 "reload the plugin"。
+    const mounted = new Map<string, { config: McpClient.Config; fiber: Fiber }>();
     for (const [server, resolved] of Object.entries(resolvedServers())) {
-      if (config.enabledServers.includes(server)) ctx.plugin(McpClient, resolved as unknown as McpClient.Config);
+      if (config.enabledServers.includes(server)) {
+        mounted.set(server, { config: resolved as unknown as McpClient.Config, fiber: ctx.plugin(McpClient, resolved as unknown as McpClient.Config) });
+      }
     }
+    const zeroToolStreak = new Map<string, number>();
+    const remountCount = new Map<string, number>();
+    const serverHasTools = (server: string): boolean => ctx.tools.schemas().some(t => t.name.startsWith(`mcp__${server}__`) || t.name.startsWith(`mcp__plugin_linktool-plugin_${server}__`));
+    let watchdogBusy = false;
+    const watchdog = async (): Promise<void> => {
+      if (watchdogBusy) return;
+      watchdogBusy = true;
+      // 看门狗自身的任何异常都不允许逸出：定时器回调里的 rejection 会被宿主
+      // 当作致命错误（见 0.2.2 mcpManager 崩溃事故）。
+      try {
+        for (const [server, entry] of mounted) {
+          if (serverHasTools(server)) { zeroToolStreak.delete(server); remountCount.delete(server); continue; }
+          const streak = (zeroToolStreak.get(server) ?? 0) + 1;
+          zeroToolStreak.set(server, streak);
+          // 指数退避：连续 3/6/12/20 轮（每轮 60s）零工具才重挂载，避免打断
+          // 缓慢启动（首装依赖下载）的健康 server，也限制故障 server 的重建频率。
+          const required = Math.min(3 * 2 ** Math.min(remountCount.get(server) ?? 0, 3), 20);
+          if (streak < required) continue;
+          zeroToolStreak.set(server, 0);
+          remountCount.set(server, (remountCount.get(server) ?? 0) + 1);
+          try { await entry.fiber.dispose(); }
+          catch (error) { ctx.logger?.warn?.(`[linktool] MCP watchdog: dispose failed for ${server}: ${error instanceof Error ? error.message : error}`); }
+          entry.fiber = ctx.plugin(McpClient, entry.config);
+          ctx.logger?.warn?.(`[linktool] MCP watchdog: server ${server} had no registered tools, remounted mcp-client for a fresh reconnect budget`);
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(`[linktool] MCP watchdog: unexpected error: ${error instanceof Error ? error.message : error}`);
+      } finally { watchdogBusy = false; }
+    };
+    const watchdogTimer = setInterval(() => void watchdog(), 60_000);
+    watchdogTimer.unref?.();
+    ctx.effect(() => () => clearInterval(watchdogTimer), 'linktool:mcp-watchdog');
   }
 }

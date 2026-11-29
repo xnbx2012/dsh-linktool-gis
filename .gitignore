@@ -33,3 +33,7 @@ resources/plugin/scripts/arcgis-mcp-server/schema.json
 
 # 本地浏览器测试残留
 .playwright-mcp/
+
+# QGIS per-profile style caches written by arcgis-mcp-server at runtime
+# (random hex names, one per QGIS instance; regenerated on demand)
+resources/plugin/scripts/arcgis-mcp-server/*_styles.db

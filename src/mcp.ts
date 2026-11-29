@@ -4,6 +4,56 @@ import { expandPaths, childEnvironment } from './paths.js';
 import { packageRoot, readJson } from './catalog.js';
 import { engineSwitchesFile } from './engines.js';
 
+/**
+ * 裸命令名 → 候选绝对路径。GUI 宿主（桌面端从资源管理器/快捷方式启动）可能带着
+ * 安装 uv/node 之前的陈旧 PATH，MCP server 以裸名 spawn 时 ENOENT，所有 mcp__
+ * 工具零注册且不自动重试——表现为"偶尔丢失 MCP 连接"。这里把常见安装位置
+ * （uv 官方安装器 ~/.local/bin、cargo、npm 全局目录等）穷举为绝对路径，
+ * 找到即用绝对路径启动，找不到再退回裸名交给 PATH。
+ */
+const commandCandidates = (command: string): string[] => {
+  const home = process.env.USERPROFILE ?? process.env.HOME ?? '';
+  const win = process.platform === 'win32';
+  const npmGlobal = process.env.APPDATA ? join(process.env.APPDATA, 'npm') : '';
+  const appDataNpm = (name: string) => (npmGlobal ? [join(npmGlobal, name + (win ? '.cmd' : ''))] : []);
+  switch (command) {
+    case 'uv':
+    case 'uvx':
+      return [
+        join(home, '.local', 'bin', command + (win ? '.exe' : '')),
+        join(home, '.cargo', 'bin', command + (win ? '.exe' : '')),
+        ...(win ? [] : ['/usr/local/bin/' + command, '/usr/bin/' + command, '/opt/homebrew/bin/' + command]),
+      ];
+    case 'npx':
+    case 'npm':
+      return [...appDataNpm(command), ...(win ? [] : ['/usr/local/bin/' + command, '/usr/bin/' + command, '/opt/homebrew/bin/' + command])];
+    case 'node':
+      return [...(win && process.env.ProgramFiles ? [join(process.env.ProgramFiles, 'nodejs', 'node.exe')] : []), ...(win ? [] : ['/usr/local/bin/node', '/usr/bin/node'])];
+    default:
+      return [];
+  }
+};
+
+/** 把裸命令名解析为绝对路径；已含路径分隔符的命令原样返回。 */
+export function resolveCommandPath(command: string): string {
+  if (!command || /[/\\]/.test(command)) return command;
+  const tried = new Set<string>();
+  const dirs = (process.env.PATH ?? '').split(process.platform === 'win32' ? ';' : ':').filter(Boolean);
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+  for (const candidate of commandCandidates(command)) {
+    if (existsSync(candidate)) return candidate;
+  }
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const path = join(dir, command + ext);
+      if (tried.has(path)) continue;
+      tried.add(path);
+      if (existsSync(path)) return path;
+    }
+  }
+  return command;
+}
+
 export interface McpConfig { type?: string; command?: string; args?: string[]; env?: Record<string, string>; cwd?: string; url?: string; headers?: Record<string, string> }
 /**
  * `uv run --with pkg` 静默复用已存在的 UV_PROJECT_ENVIRONMENT venv，不补装
@@ -52,6 +102,8 @@ export function resolveMcp(server: string, original: McpConfig, projectDir = pro
     cwd = dirname(script); args = ['run', '--project', cwd, ...args.slice(1)];
   }
   else if (command === 'uv' && args[0] === 'run') args = ['run', '--no-project', ...args.slice(1)];
+  // Bare-name comparisons are complete; only then pin the absolute executable path (GUI host PATH may be stale).
+  command = resolveCommandPath(command);
   return {
     ...common,
     transport: 'stdio',

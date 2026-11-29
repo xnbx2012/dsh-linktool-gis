@@ -33,7 +33,10 @@ export function childEnvironment(cwd: string, role = ''): NodeJS.ProcessEnv {
   // 早先这里只认 USERPROFILE，Linux 上得到相对路径 ".local/bin"，existsSync 相对 cwd 解析恒为假，
   // 于是 ~/.local/bin 进不了子进程 PATH —— 从 systemd/.desktop 启动（PATH 不含它）时全部 MCP server 启动即 ENOENT(uv)。
   const userHome = process.env.USERPROFILE ?? process.env.HOME ?? '';
+  const extraBin = [join(userHome, '.local', 'bin'), join(userHome, '.cargo', 'bin')];
+  if (process.platform === 'win32' && process.env.APPDATA) extraBin.push(join(process.env.APPDATA, 'npm'));
+  const presentBins = extraBin.filter(dir => dir && existsSync(dir));
   const uvBin = join(userHome, '.local', 'bin');
-  env.PATH = [bin, ...(userHome && existsSync(uvBin) ? [uvBin] : []), process.env.PATH ?? ''].join(process.platform === 'win32' ? ';' : ':');
+  env.PATH = [bin, ...presentBins, ...(userHome && existsSync(uvBin) && !presentBins.includes(uvBin) ? [uvBin] : []), process.env.PATH ?? ''].join(process.platform === 'win32' ? ';' : ':');
   return env;
 }
