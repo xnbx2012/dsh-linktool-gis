@@ -2,7 +2,7 @@
 
 将原 Claude Code GIS 插件迁移为 DeepSeek Harness 的 Cordis 插件。包含 **6 个 Agent、21 个注册 Skill、8 个 MCP 配置、10 个已启用的 hook 命令绑定**，以及完整的源程序、参考资料、二进制和依赖资料。原文件存放在 `resources/plugin`，提示词正文没有改写。
 
-目标版本：**DeepSeek Harness 0.2.1-rc.5 ～ 0.2.2-rc.4**。兼容区间以插件 `package.json` 的 `engines.dsh: ">=0.2.1-rc.5 <0.3.0-0"` 与 `peerDependencies`（同区间的 dsh 服务包，cordis `>=4.0.5 <5`、schemastery `>=3.18.5 <4`）共同声明（半开区间；0.2.1-rc.5、0.2.2-rc.1 与 0.2.2-rc.3 实测：插件装载、设置页读写、引擎探测与 MCP 均正常）。不要直接在 0.1.x 或 0.2.0-rc.2 上加载；这些版本的 Agent、Skill、Workflow 接口不同（如 0.2.0 缺少 `subagents.startActivation`），插件装上也会被兼容性门禁拒绝或运行失败。注意 dsh 0.2.2（cordis 4.1）存在启动期 reconcile 窗口：过早的插件侧设置写入会失败，适配层已带退避重试，宿主就绪后自动补写。
+目标版本：**DeepSeek Harness 0.2.1-rc.5 ～ 0.3.x**。兼容区间以插件 `package.json` 的 `engines.dsh: ">=0.2.1-rc.5 <0.4.0-0"` 与 `peerDependencies`（同区间的 dsh 服务包，cordis `>=4.0.5 <5`、schemastery `>=3.18.5 <4`）共同声明（半开区间；0.2.1-rc.5、0.2.2-rc.1 与 0.2.2-rc.3 实测：插件装载、设置页读写、引擎探测与 MCP 均正常；0.3.x 已对 0.3.0-rc.1 完成全量 API 面比对、类型检查与真实 Harness 运行时冒烟——六智能体委派、fork/inline Skill、Workflow 断点续跑全部通过，工具面枚举与别名注册已双端适配）。不要直接在 0.1.x 或 0.2.0-rc.2 上加载；这些版本的 Agent、Skill、Workflow 接口不同（如 0.2.0 缺少 `subagents.startActivation`），插件装上也会被兼容性门禁拒绝或运行失败。注意 dsh 0.2.2（cordis 4.1）存在启动期 reconcile 窗口：过早的插件侧设置写入会失败，适配层已带退避重试，宿主就绪后自动补写。
 
 ## 0. 设置页（LinkTool-GIS 标签页）
 

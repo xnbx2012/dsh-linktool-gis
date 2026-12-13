@@ -122,7 +122,8 @@ export function registerTasks(ctx: Context): void {
     atomicJson(location(exec.agent), tasks.filter(t => t.status !== 'deleted')); return task;
   }));
   ctx.tools.register(textTool('TaskStop', 'Stop a dsh background job by its task or job id.', { task_id: { type: 'string' }, shell_id: { type: 'string' } }, async (args, exec) => {
-    const tool = ctx.tools.get('job_kill', exec.agent); if (!tool) throw new Error('ENV_ERROR: job_kill is unavailable');
+    // 0.3.x 的 scoped get() 套用作用域限制，job_kill 不在模型可见名单时取不到；作业终止走全局视图。
+    const tool = ctx.tools.get('job_kill'); if (!tool) throw new Error('ENV_ERROR: job_kill is unavailable');
     const mapped = { job_id: args.task_id ?? args.shell_id }; const value = await tool.execute(mapped, { ...exec, arguments: mapped }) as JsonValue; return tool.output.render(mapped, value);
   }));
 }

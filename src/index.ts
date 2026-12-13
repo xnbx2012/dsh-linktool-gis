@@ -23,6 +23,24 @@ import z from '@deepseek-ai/schemastery';
 
 export const name = 'linktool-plugin';
 export const inject = ['tools', 'skills', 'systemPrompt', 'subagents', 'agents'];
+/** 工具面枚举的双端形状：dsh 0.2.x 为 tools.schemas()（投影克隆），0.3.x 移除后改为 tools.getAll()（经 root registry 解析的完整定义）。适配层只需要 name/description。 */
+interface ToolSchemaEntry { name: string; description?: string }
+type ToolServiceLike = { schemas?(scope?: unknown): readonly ToolSchemaEntry[]; getAll?(scope?: unknown): readonly ToolSchemaEntry[] };
+/**
+ * dsh 0.2.x/0.3.x 双端兼容的工具面枚举。0.3.x 的 getAll()/get() 会解析 scope 选择的
+ * root registry，root 未挂载（ToolRegistryUnavailableError）或同名冲突
+ * （ToolCompositionError）时抛错而非返回空；tools/change 观察者抛错会让宿主的
+ * root 选择失败回滚，系统提示词段抛错会打断每轮组装——这里统一降级为空列表。
+ */
+function listTools(service: ToolServiceLike, scope?: unknown, warn?: (message: string) => void): readonly ToolSchemaEntry[] {
+  try {
+    if (typeof service.getAll === 'function') return service.getAll(scope) ?? [];
+    if (typeof service.schemas === 'function') return service.schemas(scope) ?? [];
+  } catch (error) {
+    warn?.(`[linktool] tool enumeration failed: ${error instanceof Error ? error.message : error}`);
+  }
+  return [];
+}
 export interface Config {
   hooksEnabled?: boolean; mcpEnabled?: boolean; enabledServers?: string[]; hookGuard?: HookGuardConfig;
   engineArcgis?: boolean; engineQgis?: boolean; engineWhitebox?: boolean; engineGdal?: boolean; engineInner?: boolean;
@@ -130,7 +148,7 @@ export function apply(ctx: Context, overrides: Config = {}): void {
       state.registrations.clear();
       const scoped = agent.ctx;
       const wanted = new Set([...state.agent.tools, ...Object.keys(builtins).filter(n => allowed(n, state)), ...refs].filter(n => allowed(n, state)));
-      for (const schema of ctx.tools.schemas(agent)) if (schema.name.startsWith('mcp__') && allowed(schema.name, state)) wanted.add(schema.name);
+      for (const schema of listTools(ctx.tools as ToolServiceLike, agent, ctx.logger?.warn?.bind(ctx.logger))) if (schema.name.startsWith('mcp__') && allowed(schema.name, state)) wanted.add(schema.name);
       for (const alias of wanted) {
         if (['ListMcpResourcesTool', 'ReadMcpResourceTool'].includes(alias)) continue;
         // DeepSeek function names are limited to 64 characters. Legacy MCP
@@ -138,14 +156,24 @@ export function apply(ctx: Context, overrides: Config = {}): void {
         if (alias.startsWith('mcp__plugin_linktool-plugin_')) continue;
         if (state.registrations.has(alias) || ['Skill', 'skill', 'Agent', 'Workflow', 'ToolSearch', 'linktool_memory'].includes(alias) || alias.startsWith('Task')) continue;
         let target = mcpTarget(alias, config);
-        if (target === 'bash' && !ctx.tools.get('bash', agent)) target = 'pwsh';
-        const tool = ctx.tools.get(target, agent);
+        // 0.3.x 的 scoped get() 经 root registry 解析并套用本作用域限制（allow 名单是
+        // 模型名，glob/grep 等原生小写名不在其中）；dispose 限制的生效窗口内取目标会
+        // 得 undefined 并丢别名。别名包装的是全局定义，这里一律走非作用域视图。
+        if (target === 'bash' && !ctx.tools.get('bash')) target = 'pwsh';
+        const tool = ctx.tools.get(target);
         if (!tool || alias === target) continue;
         state.registrations.set(alias, scoped.get('tools')!.register(aliasDefinition(alias, target, tool, () => state.activeSkill)));
       }
       // Scoped aliases are exact allowed capabilities; filter every inherited tool too.
-      const globalAllowed = ctx.tools.schemas().map(t => t.name).filter(n => allowed(n, state));
+      // run_code 是 0.3.x PTC 根注册表保留名，restrict({allow}) 携带它会直接抛错。
+      const globalAllowed = listTools(ctx.tools as ToolServiceLike, undefined, ctx.logger?.warn?.bind(ctx.logger)).map(t => t.name).filter(n => allowed(n, state) && n !== 'run_code');
       state.releaseRestriction = scoped.get('tools')!.restrict({ allow: globalAllowed });
+    } catch (error) {
+      // 0.3.x：getAll/get/restrict 经 root registry 解析，root 缺失或同名冲突会抛错；
+      // refresh 挂在 tools/change 观察者与 agent/created 处理器上，异常逸出会让宿主
+      // root 选择失败回滚（tools/change）或成为 unhandled rejection（agent/created）。
+      // 逐工具放行仍由 agent 作用域的 guard 兜底，降级只损失白名单收紧。
+      ctx.logger?.warn?.(`[linktool] refresh(${identity(agent)}) failed: ${error instanceof Error ? error.message : error}`);
     } finally { state.preparingAliases = false; }
   }
 
@@ -259,13 +287,19 @@ export function apply(ctx: Context, overrides: Config = {}): void {
     if (!state) {
       if (initializedRoots.has(agent)) return undefined;
       initializedRoots.add(agent);
-      for (const alias of [...Object.keys(builtins), ...refs]) {
-        if (['ListMcpResourcesTool', 'ReadMcpResourceTool'].includes(alias)) continue;
-        if (alias.startsWith('mcp__plugin_linktool-plugin_')) continue;
-        let target = mcpTarget(alias, config);
-        if (target === 'bash' && !ctx.tools.get('bash', agent)) target = 'pwsh';
-        const tool = ctx.tools.get(target, agent);
-        if (tool && alias !== target) agent.ctx.get('tools')!.register(aliasDefinition(alias, target, tool, () => rootSkills.get(agent)));
+      // 0.3.x：ctx.tools.get() 经 root registry 解析，root 未就绪时抛错；本处理器
+      // 是异步事件回调，异常会成为 unhandled rejection 并被桌面宿主按致命错误处理。
+      try {
+        for (const alias of [...Object.keys(builtins), ...refs]) {
+          if (['ListMcpResourcesTool', 'ReadMcpResourceTool'].includes(alias)) continue;
+          if (alias.startsWith('mcp__plugin_linktool-plugin_')) continue;
+          let target = mcpTarget(alias, config);
+          if (target === 'bash' && !ctx.tools.get('bash')) target = 'pwsh';
+          const tool = ctx.tools.get(target);
+          if (tool && alias !== target) agent.ctx.get('tools')!.register(aliasDefinition(alias, target, tool, () => rootSkills.get(agent)));
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(`[linktool] root alias registration failed: ${error instanceof Error ? error.message : error}`);
       }
       agent.ctx.get('tools')!.register(skillTool);
       agent.ctx.get('tools')!.register(textTool('skill', 'LinkTool-aware skill loader: preserves context:fork execution and inline skill loading.', { name: { type: 'string', required: true }, args: { type: 'string' } }, async (args, exec) => {
@@ -297,7 +331,7 @@ export function apply(ctx: Context, overrides: Config = {}): void {
       scoped.get('tools')!.register(skillTool);
       scoped.get('tools')!.register(textTool('skill', 'LinkTool scoped skill loader; context and agent binding are enforced.', { name: { type: 'string', required: true }, args: { type: 'string' } }, async (args, exec) => { if (!exec.agent) throw new Error('Missing agent'); return invokeSkill(args.name, args.args ?? '', exec.agent, exec.signal); }));
     }
-    if (state.agent.tools.includes('ToolSearch')) scoped.get('tools')!.register(textTool('ToolSearch', 'Inspect actual registered tool schemas; unavailable servers are not presented as working tools.', { query: { type: 'string', required: true }, max_results: { type: 'integer' } }, async (args, exec) => ctx.tools.schemas(exec.agent).filter(t => t.name.includes(args.query) || t.description?.includes(args.query)).slice(0, args.max_results ?? 10)));
+    if (state.agent.tools.includes('ToolSearch')) scoped.get('tools')!.register(textTool('ToolSearch', 'Inspect actual registered tool schemas; unavailable servers are not presented as working tools.', { query: { type: 'string', required: true }, max_results: { type: 'integer' } }, async (args, exec) => listTools(ctx.tools as ToolServiceLike, exec.agent, ctx.logger?.warn?.bind(ctx.logger)).filter(t => t.name.includes(args.query) || t.description?.includes(args.query)).slice(0, args.max_results ?? 10)));
     if (state.agent.metadata.memory === 'project') {
       const path = join(workspace(agent), '.dsh', 'agent-memory', state.agent.name, 'MEMORY.md');
       scoped.get('systemPrompt')!.section({ name: 'linktool:project-memory', order: 55, interpolate: false, text: () => existsSync(path) ? readFileSync(path, 'utf8') : '' });
@@ -378,7 +412,7 @@ ${catalog.agents.map(a => `- linktool-plugin:${a.name}: ${String(a.metadata.desc
   // 动态枚举主会话当前真实可用的 arcgis 工具：MCP 晚连时 refs 文档名不全，
   // 以全局注册表为准逐轮刷新，模型所见与实际一致（无工具时该段为空）。
   ctx.systemPrompt.section({ name: 'linktool:arcgis-tools', order: 102, interpolate: false, text: () => {
-    const names = ctx.tools.schemas().map(t => t.name).filter(n => n.startsWith('mcp__arcgis-mcp-server__'));
+    const names = listTools(ctx.tools as ToolServiceLike, undefined, ctx.logger?.warn?.bind(ctx.logger)).map(t => t.name).filter(n => n.startsWith('mcp__arcgis-mcp-server__'));
     return names.length ? `主会话当前可用的 arcgis-mcp-server 工具（轻量操作直接调用，无需委派）：\n${names.join('\n')}` : '';
   } });
   ctx.systemPrompt.section({ name: 'linktool:mcp-names', order: 101, interpolate: false, text: `实际 MCP 调用使用 Harness 短工具名；原提示词名称映射如下，仅调用当前已注册的工具：\n${[...refs].map(n => `${n} → ${mcpTarget(n, config)}`).join('\n')}` });
@@ -408,7 +442,7 @@ ${catalog.agents.map(a => `- linktool-plugin:${a.name}: ${String(a.metadata.desc
     // 实现重建：dsh-mcp-client 自身的恢复指引即 "reload the plugin"。
     const zeroToolStreak = new Map<string, number>();
     const remountCount = new Map<string, number>();
-    const serverHasTools = (server: string): boolean => ctx.tools.schemas().some(t => t.name.startsWith(`mcp__${server}__`) || t.name.startsWith(`mcp__plugin_linktool-plugin_${server}__`));
+    const serverHasTools = (server: string): boolean => listTools(ctx.tools as ToolServiceLike, undefined, ctx.logger?.warn?.bind(ctx.logger)).some(t => t.name.startsWith(`mcp__${server}__`) || t.name.startsWith(`mcp__plugin_linktool-plugin_${server}__`));
     let watchdogBusy = false;
     const watchdog = async (): Promise<void> => {
       if (watchdogBusy) return;

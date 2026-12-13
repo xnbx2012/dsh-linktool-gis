@@ -8,6 +8,8 @@ import { catalog, body } from '../lib/catalog.js';
 import { resourceRoot } from '../lib/catalog.js';
 export const name = 'linktool-runtime-check';
 export const inject = ['llm', 'agents', 'tools', 'subagents', 'workflowEngine'];
+// dsh 0.2.x 枚举工具面为 tools.schemas()；0.3.x 移除后为 tools.getAll()。检查插件双端取其一。
+const listTools = (tools, scope) => (typeof tools.getAll === 'function' ? tools.getAll(scope) : tools.schemas(scope));
 export function apply(ctx) {
   console.log('RUNTIME check mounted');
   const calls = [];
@@ -30,8 +32,8 @@ export function apply(ctx) {
       const agent = handle.agent;
       if(process.env.LINKTOOL_VERIFY_MCP==='1') {
         const prefixes=['arcgis-mcp-server','pdf-reader-mcp','color-style','knowledge-db','MiniMax','amap-maps','bing-search'];
-        for(let i=0;i<200 && !prefixes.every(prefix=>ctx.tools.schemas().some(s=>s.name.startsWith('mcp__'+prefix+'__')));i++) await new Promise(r=>setTimeout(r,300));
-        for(const prefix of ['arcgis-mcp-server','pdf-reader-mcp','color-style','knowledge-db','MiniMax','amap-maps','bing-search']) assert(ctx.tools.schemas().some(s=>s.name.startsWith('mcp__'+prefix+'__')),prefix+' native registration');
+        for(let i=0;i<200 && !prefixes.every(prefix=>listTools(ctx.tools).some(s=>s.name.startsWith('mcp__'+prefix+'__')));i++) await new Promise(r=>setTimeout(r,300));
+        for(const prefix of ['arcgis-mcp-server','pdf-reader-mcp','color-style','knowledge-db','MiniMax','amap-maps','bing-search']) assert(listTools(ctx.tools).some(s=>s.name.startsWith('mcp__'+prefix+'__')),prefix+' native registration');
         console.log('RUNTIME PASS 7 native MCP registrations');
       }
 // 0.2.1-rc.5: startActivation 取代了 subagents.start；activation 结果通过 .result/.dispose 使用。
@@ -56,8 +58,10 @@ if (process.env.LINKTOOL_VERIFY_GIS === '1') {
         assert.equal(calls.length, before + 1);
         const captured = JSON.stringify(calls.at(-1));
         const system = calls.at(-1).messages.filter(m=>m.role==='system').flatMap(m=>m.content).map(b=>b.text??'').join('\n');
-        assert(system.includes(body(record)), 'exact original role body');
-        for(const name of record.skills) assert(system.includes(body(catalog.skills.find(s=>s.name===name))), 'full preload '+name);
+        // dsh 0.3.x 组装 system prompt 时会去掉每个 section 文本的首尾空白（正文逐字保留），
+        // 0.2.x 原样保留；按 trim 后比对对两种组装行为都成立。
+        assert(system.includes(body(record).trim()), 'exact original role body');
+        for(const name of record.skills) assert(system.includes(body(catalog.skills.find(s=>s.name===name)).trim()), 'full preload '+name);
         assert(!captured.includes('PARENT_HISTORY_SENTINEL'), 'no inherited parent history');
         assert(captured.includes(body(record).slice(0, 80).replaceAll('\n', '\\n').replaceAll('\r', '\\r').replaceAll('"', '\\"')) || captured.includes(record.name), 'role prompt');
         const names = calls.at(-1).tools.map(t => t.name);
